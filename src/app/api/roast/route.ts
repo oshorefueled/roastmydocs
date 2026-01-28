@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Anthropic from '@anthropic-ai/sdk';
 import TurndownService from 'turndown';
-
-// Simple in-memory rate limiting
-const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
-const RATE_LIMIT_WINDOW = 60000; // 1 minute
-const MAX_REQUESTS_PER_WINDOW = 10;
+import {
+  getClientIdentifier,
+  checkRateLimit,
+  MAX_REQUESTS_PER_WINDOW,
+  RATE_LIMIT_WINDOW,
+} from '@/lib/rate-limit';
+import { isValidUrl } from '@/lib/utils';
 
 // Initialize turndown for HTML to markdown conversion
 const turndownService = new TurndownService({
@@ -26,41 +28,6 @@ Rules for your roasts:
 7. Despite being mean, keep it entertaining and witty
 
 Your personality: sarcasm, wit, and brutal honesty. You've seen it all and you're not impressed.`;
-
-function getClientIdentifier(request: NextRequest): string {
-  // Try to get real IP from various headers (useful for proxied requests)
-  const forwardedFor = request.headers.get('x-forwarded-for');
-  const realIp = request.headers.get('x-real-ip');
-  const cfConnectingIp = request.headers.get('cf-connecting-ip');
-
-  if (forwardedFor) return forwardedFor.split(',')[0].trim();
-  if (realIp) return realIp;
-  if (cfConnectingIp) return cfConnectingIp;
-
-  // Fallback to a default if we can't determine the IP
-  return 'unknown';
-}
-
-function checkRateLimit(identifier: string): boolean {
-  const now = Date.now();
-  const record = rateLimitMap.get(identifier);
-
-  if (!record || now > record.resetTime) {
-    // Create new rate limit window
-    rateLimitMap.set(identifier, {
-      count: 1,
-      resetTime: now + RATE_LIMIT_WINDOW,
-    });
-    return true;
-  }
-
-  if (record.count >= MAX_REQUESTS_PER_WINDOW) {
-    return false;
-  }
-
-  record.count++;
-  return true;
-}
 
 async function fetchWebContent(url: string): Promise<string> {
   try {
@@ -103,19 +70,19 @@ async function fetchWebContent(url: string): Promise<string> {
   }
 }
 
-function isValidUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    // Only allow http and https protocols
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    // Parse request body with error handling for malformed JSON
+    let body: { url?: string };
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid JSON in request body' },
+        { status: 400 }
+      );
+    }
+
     const { url } = body;
 
     if (!url || typeof url !== 'string') {
@@ -125,10 +92,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Validate URL format
-    if (!isValidUrl(url)) {
+    // Validate URL format and check for SSRF
+    const urlValidation = isValidUrl(url);
+    if (!urlValidation.valid) {
       return NextResponse.json(
-        { error: 'Invalid URL format. Must be a valid HTTP or HTTPS URL.' },
+        { error: urlValidation.error || 'Invalid URL format. Must be a valid HTTP or HTTPS URL.' },
         { status: 400 }
       );
     }

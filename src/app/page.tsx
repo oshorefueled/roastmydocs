@@ -2,16 +2,39 @@
 
 import { useState } from 'react';
 
+// Type guards for API response validation
+type RoastResponse = { roast: string };
+type ErrorResponse = { error: string };
+
+function isRoastResponse(data: unknown): data is RoastResponse {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'roast' in data &&
+    typeof (data as RoastResponse).roast === 'string'
+  );
+}
+
+function isErrorResponse(data: unknown): data is ErrorResponse {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'error' in data &&
+    typeof (data as ErrorResponse).error === 'string'
+  );
+}
+
 export default function HomePage() {
   const [url, setUrl] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [roastResult, setRoastResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Align with server-side validation - only allow http/https
   const isValidUrl = (string: string): boolean => {
     try {
-      new URL(string);
-      return true;
+      const parsed = new URL(string);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
     } catch {
       return false;
     }
@@ -34,23 +57,45 @@ export default function HomePage() {
     setIsLoading(true);
 
     try {
+      // Add 30 second timeout for the fetch request
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+
       const response = await fetch('/api/roast', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ url }),
+        signal: controller.signal,
       });
 
+      clearTimeout(timeoutId);
+
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to roast documentation');
+        const errorData = await response.json() as unknown;
+        if (isErrorResponse(errorData)) {
+          throw new Error(errorData.error);
+        }
+        throw new Error('Failed to roast documentation');
       }
 
-      const data = await response.json();
-      setRoastResult(data.roast);
+      const data = await response.json() as unknown;
+      if (isRoastResponse(data)) {
+        setRoastResult(data.roast);
+      } else {
+        throw new Error('Invalid response format from server');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong');
+      if (err instanceof Error) {
+        if (err.name === 'AbortError') {
+          setError('Request timeout - the server took too long to respond');
+        } else {
+          setError(err.message);
+        }
+      } else {
+        setError('Something went wrong');
+      }
     } finally {
       setIsLoading(false);
     }
